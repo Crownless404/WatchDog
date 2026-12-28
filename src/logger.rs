@@ -4,20 +4,22 @@ use std::io::{self, Write};
 use rev_lines::RevLines;
 use sha2::{Digest, Sha256};
 
-use crate::{SMC::SMC, profile::{self, MIN_TRACKED_IDS, SHOULD_LOG, SHOULD_LOG_RESOURCES, SHOULD_PROFILE}};
+use crate::{SMC::SMC, profile::ProfileConfig};
 
 pub struct ErrorLogger {
     file : File,
+    profile : ProfileConfig
 }
 
 impl ErrorLogger {
-    pub fn new() -> Self {
+    pub fn new(profile : ProfileConfig) -> Self {
         Self {
             file : OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(profile::ERROR_FILE_PATH)
+                .open(profile.ERROR_FILE_PATH.clone())
                 .unwrap(),
+            profile,
         }
     }
 
@@ -26,7 +28,7 @@ impl ErrorLogger {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-        if SHOULD_LOG {
+        if self.profile.SHOULD_LOG {
             writeln!(self.file, "{}|{}", timestamp, message).unwrap();
         } else {
             println!("{}|{}", timestamp, message);
@@ -36,16 +38,18 @@ impl ErrorLogger {
 
 pub struct SystemLogger {
     file : File,
+    profile : ProfileConfig
 }
 
 impl SystemLogger {
-    pub fn new() -> Self {
+    pub fn new(profile : ProfileConfig) -> Self {
         Self {
             file : OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(profile::SYSTEM_FILE_PATH)
+                .open(profile.SYSTEM_FILE_PATH.clone())
                 .unwrap(),
+            profile,
         }
     }
 
@@ -54,7 +58,7 @@ impl SystemLogger {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-        if SHOULD_PROFILE {
+        if self.profile.SHOULD_PROFILE {
             writeln!(self.file, "{}|{}", timestamp, message).unwrap();
         } else {
             println!("{}|{}", timestamp, message);
@@ -64,18 +68,18 @@ impl SystemLogger {
 
 pub struct ResourceLogger {
     file : File,
-    hasher : Sha256,
+    profile : ProfileConfig,
 }
 
 impl ResourceLogger {
-    pub fn new() -> Self {
+    pub fn new(profile : ProfileConfig) -> Self {
         Self {
             file : OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(profile::RESOURCE_FILE_PATH)
+                .open(profile.RESOURCE_FILE_PATH.clone())
                 .unwrap(),
-            hasher : Sha256::new(),
+            profile,
         }
     }
 
@@ -100,7 +104,7 @@ impl ResourceLogger {
         let checksum = hex::encode(result);
 
         let log_entry_with_checksum = format!("{}|{}\n", checksum, log_entry.trim_end());
-        if SHOULD_LOG_RESOURCES {
+        if self.profile.SHOULD_LOG_RESOURCES {
             write!(self.file, "{}", log_entry_with_checksum).expect("Failed to write to log file");
         }
     }
@@ -108,11 +112,11 @@ impl ResourceLogger {
     pub fn get_last(&mut self) -> io::Result<Vec<String>> {
         let mut file = OpenOptions::new()
             .read(true)
-            .open(profile::RESOURCE_FILE_PATH)?;
+            .open(self.profile.RESOURCE_FILE_PATH.clone())?;
 
         let rev_lines = RevLines::new(file);
 
-        let mut lines: Vec<String> = rev_lines.take(MIN_TRACKED_IDS).collect::<Result<_, _>>()
+        let mut lines: Vec<String> = rev_lines.take(self.profile.MIN_TRACKED_IDS).collect::<Result<_, _>>()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         lines.reverse(); // RevLines yields bottom-to-top
         Ok(lines)
@@ -123,7 +127,7 @@ impl ResourceLogger {
 mod tests {
     use std::time::Instant;
 
-use crate::{handler::construct_smcs, logger};
+use crate::{handler::construct_smcs, logger, profile::initialize_profile};
 
     /// Reads current RSS and peak RSS (VmHWM) in bytes on Linux.
     #[cfg(target_os = "linux")]
@@ -177,7 +181,7 @@ use crate::{handler::construct_smcs, logger};
 
         // --- Replace this call with the function you want to test ---
 
-        let mut logger = logger::ResourceLogger::new();
+        let mut logger = logger::ResourceLogger::new(initialize_profile());
 
         for i in 0..100 {
             let system_hash = i;

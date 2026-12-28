@@ -1,4 +1,3 @@
-use sysinfo::System;
 
 pub(crate) mod SMC;
 pub mod hash;
@@ -9,7 +8,6 @@ pub(crate) mod logger;
 
 // System Metric Capsule - SMC
 
-use sha2::{Sha256, Digest};
 
 use crate::usage_determiner::UsageDeterminer;
 

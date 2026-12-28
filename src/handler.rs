@@ -15,8 +15,8 @@ pub fn construct_smcs(sys : &mut System, payload : &mut Vec<SMC>) {
         payload.push(
             SMC {
                 pid_code : process.name().to_string_lossy().to_string() + " - " + &pid.to_string(),
-                ram : process.memory() as u128 >> 10,
-                virtual_memory : (process.virtual_memory() >> 10) as u128,
+                ram : process.memory() as u64 >> 10,
+                virtual_memory : (process.virtual_memory() >> 10) as u64,
                 cpu : process.cpu_usage(),
                 disk : process.disk_usage()
             }

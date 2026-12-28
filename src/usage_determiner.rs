@@ -2,16 +2,16 @@
 // Just joking
 // It is the code that handles the usage and memory leak logic
 
-use core::error;
 use std::{thread, time::{Duration, SystemTime, UNIX_EPOCH}};
 
+use sha2::{Digest, Sha256};
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, System};
 
 use crate::{SMC::SMC, handler::construct_smcs, hash::system_hash, logger::{
         ErrorLogger, 
         ResourceLogger, 
         SystemLogger
-    }, profile::{self, DELAY_SECONDS, HIGH_CPU_USAGE, HIGH_RAM_USAGE, MIN_LEAK_RATE, MIN_R2, N}
+    }, profile::{N, ProfileConfig, initialize_profile}
 };
 
 pub struct UsageDeterminer {
@@ -30,7 +30,8 @@ impl UsageDeterminer {
     }
 
     pub fn run(&mut self) {
-        let mut error_logger = ErrorLogger::new();
+        let profile = initialize_profile();
+        let mut error_logger = ErrorLogger::new(profile.clone());
         let mut sys = match System::new_with_specifics(
             sysinfo::RefreshKind::nothing()
                 .with_processes(ProcessRefreshKind::everything())
@@ -52,8 +53,13 @@ impl UsageDeterminer {
             }
         };
 
-        let mut resource_logger = ResourceLogger::new();
-        let mut system_logger = SystemLogger::new();
+        let mut resource_logger = ResourceLogger::new(profile.clone());
+
+        if let Ok(lines) = resource_logger.get_last() {
+            self.repopulate_from_logs(lines, sys_hash);
+        }
+
+        let mut system_logger = SystemLogger::new(profile.clone());
         let mut payload : Vec<SMC> = Vec::new();
         loop {
             construct_smcs(&mut sys, &mut payload);
@@ -63,13 +69,13 @@ impl UsageDeterminer {
             self.curr_payload = payload.clone();
             self.scan_tick += 1;
 
-            self.track(&mut sys, &mut system_logger);
+            self.track(&mut sys, &mut system_logger, &profile);
 
-            thread::sleep(Duration::from_secs(DELAY_SECONDS));
+            thread::sleep(Duration::from_secs(profile.DELAY_SECONDS));
         }
     }
 
-    pub fn track(&mut self, sys : &mut System, system_logger : &mut SystemLogger) {
+    pub fn track(&mut self, sys : &mut System, system_logger : &mut SystemLogger, profile : &ProfileConfig) {
 
         sys.refresh_cpu_specifics(CpuRefreshKind::everything());
         sys.refresh_memory_specifics(MemoryRefreshKind::everything());
@@ -84,14 +90,14 @@ impl UsageDeterminer {
 
         let cpu_pct = sys.global_cpu_usage() as f64;
 
-        if ram_pct > HIGH_RAM_USAGE {
+        if ram_pct > profile.HIGH_RAM_USAGE {
             system_logger.log(&format!(
                 "High RAM usage detected: {:.2}% used ({} KB used of {} KB total)",
                 ram_pct, used_ram, total_ram
             ));
         }
 
-        if cpu_pct > HIGH_CPU_USAGE {
+        if cpu_pct > profile.HIGH_CPU_USAGE {
             system_logger.log(&format!(
                 "High CPU usage detected: {:.2}% used",
                 cpu_pct
@@ -123,9 +129,9 @@ impl UsageDeterminer {
                     //let mut m_kb_per_sec = 0.0;
                     //let mut r2 = 0.0;
 
-                    let (m_kb_per_sec, r2) = get_m_and_r2(r, time);
+                    let (m_kb_per_sec, r2) = get_m_and_r2(r, time, profile);
 
-                    if m_kb_per_sec > MIN_LEAK_RATE && r2 > MIN_R2 {
+                    if m_kb_per_sec > profile.MIN_LEAK_RATE && r2 > profile.MIN_R2 {
                         system_logger.log(&format!(
                             "PID: {}, RAM Leak Detected! Rate: {:.2} KB/s, R²: {:.4}",
                             smc.pid_code, m_kb_per_sec, r2
@@ -139,7 +145,7 @@ impl UsageDeterminer {
                 self.trackers.push(PIDTracker {
                     pid_code: smc.pid_code.clone(),
                     last_seen: self.scan_tick,
-                    stabilizing: profile::STARTUP_DELAY_COST,
+                    stabilizing: profile.STARTUP_DELAY_COST,
                     ram_ring: RamRing::new(),
                 });
             }
@@ -148,14 +154,80 @@ impl UsageDeterminer {
         // Prune dead processes that didn't appear in this scan
         self.trackers.retain(|t| t.last_seen == self.scan_tick);
     }
+
+    pub fn repopulate_from_logs(&mut self, lines: Vec<String>, current_sys_hash: u64) {
+        for line in lines {
+            // Format: checksum|timestamp|system_hash|payload|
+            let mut parts = line.splitn(4, '|');
+            let _checksum = match parts.next() { Some(s) => s, None => continue };
+            let timestamp: u64 = match parts.next().and_then(|s| s.parse().ok()) {
+                Some(t) => t,
+                None => continue,
+            };
+            let system_hash: u64 = match parts.next().and_then(|s| s.parse().ok()) {
+                Some(h) => h,
+                None => continue,
+            };
+            let payload = match parts.next() {
+                Some(p) => p.trim_end_matches('|'),
+                None => continue,
+            };
+
+            let log_entry = format!("{}|{}|{}|\n", timestamp, system_hash, payload);
+
+            let mut hasher = Sha256::new();
+            hasher.update(log_entry.as_bytes());
+    
+            // Finalize and convert to a hex string
+            let result = hasher.finalize();
+            let checksum = hex::encode(result);
+
+            if checksum != _checksum {
+                continue;
+            }
+
+            // Skip logs from a different system configuration
+            if system_hash != current_sys_hash {
+                continue;
+            }
+
+            for smc_str in payload.split(';').filter(|s| !s.is_empty()) {
+                let Some((pid_code, ram)) = parse_smc_ram(smc_str) else {
+                    continue;
+                };
+
+                if let Some(tracker) = self.trackers.iter_mut().find(|t| t.pid_code == pid_code) {
+                    tracker.ram_ring.add(ram, timestamp);
+                } else {
+                    let mut ram_ring = RamRing::new();
+                    ram_ring.add(ram, timestamp);
+                    self.trackers.push(PIDTracker {
+                        pid_code,
+                        last_seen: self.scan_tick,
+                        stabilizing: 0, // Already running prior to crash
+                        ram_ring,
+                    });
+                }
+            }
+        }
+    }
 }
 
-fn get_m_and_r2(r: Vec<u64>, time: Vec<u64>) -> (f64, f64) {
+fn parse_smc_ram(smc_str: &str) -> Option<(String, u64)> {
+    // Split on "/ ram: " first so '/' inside Linux process names doesn't break pid_code
+    let (pid_part, rest) = smc_str.split_once("/ ram: ")?;
+    let pid_code = pid_part.strip_prefix("pid_code: ")?.to_string();
+    let ram_str = rest.split('/').next()?.trim();
+    let ram = ram_str.parse::<u64>().ok()?;
+    Some((pid_code, ram))
+}
+
+fn get_m_and_r2(r: Vec<u64>, time: Vec<u64>, profile : &ProfileConfig) -> (f64, f64) {
     let mut m_kb_per_sec = 0.0;
     let mut r2 = 0.0;
 
-    if r.len() >= profile::MIN_TRACKED_IDS {
-        let start = r.len() - profile::MIN_TRACKED_IDS;
+    if r.len() >= profile.MIN_TRACKED_IDS {
+        let start = r.len() - profile.MIN_TRACKED_IDS;
         let recent_r = &r[start..];
         let recent_t = &time[start..];
 
@@ -233,23 +305,13 @@ impl RamRing {
     }
 
     pub fn get_ram(&self) -> Vec<u64> {
-        let mut r = [0; N];
-        let mut k = 0;
-        for i in self.idx..N {
-            r[k] = self.ram[i];
-            k += 1;
-        }
-
-        for i in 0..self.idx {
-            r[k] = self.ram[i];
-            k += 1;
-        }
-
         if self.len < N {
-            r[0..self.len].to_vec()
-        } else {
-            r[0..N].to_vec()
+            return self.ram[0..self.len].to_vec();
         }
+        let mut r = Vec::with_capacity(N);
+        r.extend_from_slice(&self.ram[self.idx..N]);
+        r.extend_from_slice(&self.ram[0..self.idx]);
+        r
     }
 
     pub fn get_time(&self) -> Vec<u64> {
